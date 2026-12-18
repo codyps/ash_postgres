@@ -28,7 +28,7 @@ The same option works for `Ash.create/2` with `upsert?: true`, `Ash.bulk_create/
 
 - `:previous_record` is the record as it was immediately before the write. It holds the same attributes as the returned record, with no calculations, aggregates or relationships loaded. It is `nil` when an upsert inserted the record.
 - `:changed_attributes` lists the attributes whose value differs from the previous record. For an inserted record, it lists every returned attribute.
-- `:changed?` is `true` when `:changed_attributes` is not empty.
+- `:changed?` is `true` when `:changed_attributes` is not empty. `Ash.Resource.changed?/2` answers the same question for chosen attributes, with `only:` or `except:`.
 
 Field policies apply to this metadata as they apply to the returned record. An attribute the actor can't read is an `%Ash.ForbiddenField{}` in `:previous_record` too, and is left out of `:changed_attributes`. `:changed?` still describes the whole write, so it is `true` when only a hidden attribute changed.
 
@@ -63,7 +63,14 @@ The previous values come from PostgreSQL 18's `RETURNING old.<column>`, in the s
 
 Values are compared in Elixir with the attribute type's own equality (`Ash.Type.equal?/3`), the same way as on Ash's other data layers (see `Ash.DataLayer.PreviousValues`). For example, a case-only change to a `:ci_string` attribute is not a change.
 
-Attributes with an `update_default`, such as `updated_at` from `update_timestamp`, are never compared. Otherwise every update would count as a change.
+Every attribute is compared, including update defaults such as `updated_at`. An update only sets `updated_at` when another value changes, but an upsert that takes its `DO UPDATE` branch always sets it, so an upsert with the same values reports `changed?: true` with `changed_attributes: [:updated_at]`. To ask whether anything else changed, use `Ash.Resource.changed?/2`:
+
+```elixir
+Ash.Resource.changed?(post, except: [:updated_at])
+Ash.Resource.changed?(post, only: [:title, :score])
+```
+
+To avoid writing such rows at all, use an `upsert_condition` as shown above.
 
 ## Limitations
 

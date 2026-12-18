@@ -79,7 +79,7 @@ defmodule AshPostgres.Test.PreviousValuesTest do
       assert {true, changed, nil} = meta(post)
       assert :title in changed
       assert :score in changed
-      refute :updated_at in changed
+      assert :updated_at in changed
     end
 
     test "an update reports the previous record and only the attributes that changed" do
@@ -88,22 +88,27 @@ defmodule AshPostgres.Test.PreviousValuesTest do
 
       post = upsert(%{id: id, title: "a", score: 2})
 
-      assert {true, [:score], previous} = meta(post)
+      assert {true, [:score, :updated_at], previous} = meta(post)
       assert previous.id == id
       assert previous.score == 1
       assert previous.title == "a"
       assert post.score == 2
     end
 
-    test "an update that writes the same values is not a change, despite `updated_at`" do
+    test "an update that writes the same values only changes `updated_at`" do
       id = Ash.UUID.generate()
       first = upsert(%{id: id, title: "a", score: 1})
+      Process.sleep(2)
 
       post = upsert(%{id: id, title: "a", score: 1})
 
-      assert {false, [], previous} = meta(post)
+      assert {true, [:updated_at], previous} = meta(post)
       assert previous.score == 1
-      assert DateTime.compare(post.updated_at, first.updated_at) in [:gt, :eq]
+      assert previous.updated_at == first.updated_at
+      assert DateTime.after?(post.updated_at, first.updated_at)
+
+      refute Ash.Resource.changed?(post, except: [:updated_at])
+      refute Ash.Resource.changed?(post, only: [:title, :score])
     end
 
     test "an upsert skipped by its condition is not a change" do
@@ -126,7 +131,7 @@ defmodule AshPostgres.Test.PreviousValuesTest do
       assert {false, [], %{title: "a"}} = meta(post)
     end
 
-    test "a case-only change to a ci_string is not a change, as Ash compares them" do
+    test "a case-only change to a ci_string is not a change to it, as Ash compares them" do
       id = Ash.UUID.generate()
 
       Post
@@ -139,7 +144,7 @@ defmodule AshPostgres.Test.PreviousValuesTest do
         |> Ash.create!(upsert?: true, upsert_fields: [:category], return_previous?: true)
 
       assert to_string(post.category) == "FOO"
-      assert {false, [], previous} = meta(post)
+      assert {true, [:updated_at], previous} = meta(post)
       assert to_string(previous.category) == "foo"
     end
 
@@ -174,8 +179,10 @@ defmodule AshPostgres.Test.PreviousValuesTest do
 
       by_id = Map.new(records, &{&1.id, &1})
 
-      assert {true, [:title], %{title: "a"}} = meta(by_id[existing.id])
-      assert {false, [], %{title: "b"}} = meta(by_id[unchanged.id])
+      assert {true, [:title, :updated_at], %{title: "a"}} = meta(by_id[existing.id])
+      # Rewritten with the same values: only `updated_at` changed.
+      assert {true, [:updated_at], %{title: "b"}} = meta(by_id[unchanged.id])
+      refute Ash.Resource.changed?(by_id[unchanged.id], except: [:updated_at])
       assert {true, _, nil} = meta(by_id[new_id])
     end
   end
@@ -202,7 +209,7 @@ defmodule AshPostgres.Test.PreviousValuesTest do
         |> Ash.Changeset.for_update(:update, %{title: "b"})
         |> Ash.update!(return_previous?: true)
 
-      assert {true, [:title], previous} = meta(updated)
+      assert {true, [:title, :updated_at], previous} = meta(updated)
       assert previous.title == "a"
       assert previous.score == 5
     end
@@ -223,7 +230,7 @@ defmodule AshPostgres.Test.PreviousValuesTest do
         |> Ash.Changeset.select([:score])
         |> Ash.update!(return_previous?: true)
 
-      assert {true, [:score], previous} = meta(updated)
+      assert {true, [:score, :updated_at], previous} = meta(updated)
       assert previous.id == post.id
       assert previous.score == 1
     end
@@ -237,7 +244,7 @@ defmodule AshPostgres.Test.PreviousValuesTest do
         |> Ash.update!(return_previous?: true)
 
       assert updated.score == 11
-      assert {true, [:score], %{score: 1}} = meta(updated)
+      assert {true, [:score, :updated_at], %{score: 1}} = meta(updated)
     end
 
     test "an atomic bulk update of a query reports per record", %{post: post} do
@@ -257,7 +264,7 @@ defmodule AshPostgres.Test.PreviousValuesTest do
 
       by_id = Map.new(records, &{&1.id, &1})
 
-      assert {true, [:score], %{score: 1}} = meta(by_id[post.id])
+      assert {true, [:score, :updated_at], %{score: 1}} = meta(by_id[post.id])
       assert {false, [], %{score: 2}} = meta(by_id[other.id])
     end
 
@@ -276,7 +283,7 @@ defmodule AshPostgres.Test.PreviousValuesTest do
 
       by_id = Map.new(records, &{&1.id, &1})
 
-      assert {true, [:score], %{score: 1}} = meta(by_id[post.id])
+      assert {true, [:score, :updated_at], %{score: 1}} = meta(by_id[post.id])
       assert {false, [], %{score: 2}} = meta(by_id[other.id])
     end
   end
@@ -319,7 +326,7 @@ defmodule AshPostgres.Test.PreviousValuesTest do
         |> Ash.update!(return_previous?: true)
 
       assert DateTime.after?(changed.updated_at, post.updated_at)
-      assert {true, [:score], _} = meta(changed)
+      assert {true, [:score, :updated_at], _} = meta(changed)
     end
 
     # An upsert always sets its upsert fields and update defaults. To leave the row, and so
@@ -364,7 +371,7 @@ defmodule AshPostgres.Test.PreviousValuesTest do
 
       refute Ash.Resource.get_metadata(changed, :upsert_skipped)
       assert DateTime.after?(changed.updated_at, post.updated_at)
-      assert {true, [:score], %{score: nil}} = meta(changed)
+      assert {true, [:score, :updated_at], %{score: nil}} = meta(changed)
     end
 
     test "a bulk upsert with an upsert_condition only touches the rows that change" do
@@ -402,7 +409,7 @@ defmodule AshPostgres.Test.PreviousValuesTest do
       assert {false, [], _} = meta(by_id[same.id])
 
       assert DateTime.after?(by_id[different.id].updated_at, different.updated_at)
-      assert {true, [:score], %{score: 1}} = meta(by_id[different.id])
+      assert {true, [:score, :updated_at], %{score: 1}} = meta(by_id[different.id])
     end
   end
 
