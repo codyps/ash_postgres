@@ -65,6 +65,8 @@ defmodule AshPostgres.Merge do
     * `:when_matched_condition_query` - optional `Ecto.Query` (`select: 1`, `where: <cond>`) whose
       WHERE becomes `WHEN MATCHED AND (<cond>)` (may reference `EXCLUDED`)
     * `:returning` - `true`, a list of fields, or `false`/`nil`
+    * `:previous` - `true` to also return each row's previous values, with
+      PostgreSQL 18's `RETURNING old` (see `AshPostgres.PreviousValues`). Requires `:returning`.
     * `:report_action?` - when true, append `merge_action()` and tag returned records with
       `:upsert_action` (`:update`) metadata
 
@@ -286,6 +288,17 @@ defmodule AshPostgres.Merge do
       false -> {"", nil}
       fields -> build_returning_fields(fields, resource, target_alias, opts[:report_action?])
     end
+    |> add_previous(opts[:previous])
+  end
+
+  # `RETURNING ..., old."col", ...`: one previous value per returned column, after everything
+  # else (see `AshPostgres.PreviousValues`).
+  defp add_previous({sql, nil}, _previous), do: {sql, nil}
+  defp add_previous({sql, fields}, previous) when previous in [nil, false], do: {sql, fields}
+
+  defp add_previous({sql, %{sources: sources} = fields}, previous) do
+    {sql <> ", " <> Enum.map_join(sources, ", ", &"old.#{quote_name(&1)}"),
+     Map.put(fields, :previous, previous)}
   end
 
   defp build_returning_fields(fields, resource, target_alias, report_action?) do
@@ -320,30 +333,73 @@ defmodule AshPostgres.Merge do
   # `:update`).
   def load_returned_rows(_repo, _resource, _rows, nil, _meta), do: nil
 
-  def load_returned_rows(repo, resource, rows, %{sources: sources, action: mode}, meta) do
+  #
+  # When `returning_fields` has `previous: true`, each row is
+  # followed by one more value per source column, from `RETURNING old.<col>`, which become the
+  # metadata described in `AshPostgres.PreviousValues`.
+  def load_returned_rows(repo, resource, rows, %{sources: sources, action: mode} = fields, meta) do
+    previous = fields[:previous]
+    source_count = length(sources)
+
     Enum.map(rows, fn row ->
+      {row, old_values} =
+        if previous do
+          Enum.split(row, length(row) - source_count)
+        else
+          {row, nil}
+        end
+
       {source_values, action} =
         if mode do
-          {action_value, values} = List.pop_at(row, length(sources))
+          {action_value, values} = List.pop_at(row, source_count)
           {Enum.zip(sources, values), upsert_action(mode, action_value)}
         else
           {Enum.zip(sources, row), nil}
         end
 
-      record =
-        repo.load(resource, Map.new(source_values))
-        |> Map.put(:__meta__, %Ecto.Schema.Metadata{
-          state: :loaded,
-          source: meta.source,
-          prefix: meta[:prefix],
-          schema: resource
-        })
+      record = load_record(repo, resource, source_values, meta)
 
-      if action do
-        Ash.Resource.put_metadata(record, :upsert_action, action)
+      record =
+        if action do
+          Ash.Resource.put_metadata(record, :upsert_action, action)
+        else
+          record
+        end
+
+      if previous do
+        previous_record = load_record(repo, resource, Enum.zip(sources, old_values), meta)
+
+        previous_record =
+          if AshPostgres.PreviousValues.inserted?(resource, Map.from_struct(previous_record)) do
+            nil
+          else
+            previous_record
+          end
+
+        AshPostgres.PreviousValues.put_metadata(
+          record,
+          previous_record,
+          Enum.map(sources, &field_for_source(resource, &1))
+        )
       else
         record
       end
+    end)
+  end
+
+  defp load_record(repo, resource, source_values, meta) do
+    repo.load(resource, Map.new(source_values))
+    |> Map.put(:__meta__, %Ecto.Schema.Metadata{
+      state: :loaded,
+      source: meta.source,
+      prefix: meta[:prefix],
+      schema: resource
+    })
+  end
+
+  defp field_for_source(resource, source) do
+    Enum.find(resource.__schema__(:fields), source, fn field ->
+      resource.__schema__(:field_source, field) == source
     end)
   end
 

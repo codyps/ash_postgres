@@ -1,0 +1,69 @@
+<!--
+SPDX-FileCopyrightText: 2020 Zach Daniel
+
+SPDX-License-Identifier: MIT
+-->
+
+# Previous values and change detection
+
+An update or upsert can report, for each record it returns, what the record held before the write and whether the write actually changed it. Ask for it with the `return_previous?: true` option:
+
+```elixir
+post =
+  post
+  |> Ash.Changeset.for_update(:update, %{title: "new"})
+  |> Ash.update!(return_previous?: true)
+
+Ash.Resource.get_metadata(post, :changed?)
+# => true
+Ash.Resource.get_metadata(post, :changed_attributes)
+# => [:title]
+Ash.Resource.get_metadata(post, :previous_record).title
+# => "old"
+```
+
+The same option works for `Ash.create/2` with `upsert?: true`, `Ash.bulk_create/4` with `upsert?: true`, and `Ash.bulk_update/4` (with any strategy). Bulk actions need `return_records?: true`. A create that is not an upsert has no previous values, and its records carry none of this metadata.
+
+## Metadata
+
+- `:previous_record` is the record as it was immediately before the write. It holds the same attributes as the returned record, with no calculations, aggregates or relationships loaded. It is `nil` when an upsert inserted the record.
+- `:changed_attributes` lists the attributes whose value differs from the previous record. For an inserted record, it lists every returned attribute.
+- `:changed?` is `true` when `:changed_attributes` is not empty.
+
+A write that changes nothing still has this metadata: an upsert skipped by its `upsert_condition` (returned with `return_skipped_upsert?: true`), or an update with no changes, reports itself as its own previous record, with `changed?: false`.
+
+## Only touching `updated_at` when something changes
+
+An update already only touches `updated_at` (and other update defaults) when a value it writes differs from the stored one: Ash renders the default as `CASE WHEN <new> IS DISTINCT FROM <old> THEN <now> ELSE updated_at END`.
+
+An upsert that takes its `DO UPDATE` branch always writes its `upsert_fields` and update defaults. To leave the row, and so `updated_at`, alone when nothing would change, skip the upsert with an `upsert_condition` that compares each upserted field to the incoming value:
+
+```elixir
+Ash.bulk_create!(rows, MyApp.Post, :create,
+  upsert?: true,
+  upsert_fields: [:title, :score],
+  upsert_condition:
+    expr(
+      is_distinct_from(title, upsert_conflict(:title)) or
+        is_distinct_from(score, upsert_conflict(:score))
+    ),
+  return_skipped_upsert?: true,
+  return_records?: true,
+  return_previous?: true
+)
+```
+
+This becomes the `WHERE` of `ON CONFLICT ... DO UPDATE`, so rows whose values already match are not written at all. Use `is_distinct_from/2` rather than `!=`, so that a change to or from `nil` counts. With `return_skipped_upsert?: true` the skipped records are returned too, tagged `:upsert_skipped`, and with `return_previous?: true` they report `changed?: false`.
+
+## How it works
+
+The previous values come from PostgreSQL 18's `RETURNING old.<column>`, in the same statement as the write. There is no extra query, and no window in which a concurrent write could change the row between the read and the write. For the same reason, the previous record is what was stored, even if the record the changeset was built from is stale.
+
+Values are compared in Elixir with the attribute type's own equality (`Ash.Type.equal?/3`), the same way as on Ash's other data layers (see `Ash.DataLayer.PreviousValues`). For example, a case-only change to a `:ci_string` attribute is not a change.
+
+Attributes with an `update_default`, such as `updated_at` from `update_timestamp`, are never compared. Otherwise every update would count as a change.
+
+## Limitations
+
+- Requires PostgreSQL 18 or later, as declared by your repo's `min_pg_version/0`, and is not yet supported for temporal resources. `Ash.DataLayer.data_layer_can?(resource, :return_previous)` tells whether a resource supports it. Asking for it on one that doesn't fails with `Ash.Error.Invalid.ReturnPreviousNotSupported` before anything is written.
+- Returning both the new and the previous values doubles the size of each returned row.

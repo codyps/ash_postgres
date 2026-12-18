@@ -55,6 +55,8 @@ defmodule AshPostgres.Upsert do
       `where` (the upsert condition), rendered into `DO UPDATE SET ... [WHERE ...]`
     * `:conflict_target` (required) - a list of attribute names, or `{:unsafe_fragment, sql}`
     * `:returning` - `true`, a list of fields, or `false`/`nil`
+    * `:previous` - `true` to also return each row's previous values, with
+      PostgreSQL 18's `RETURNING old` (see `AshPostgres.PreviousValues`). Requires `:returning`.
     * `:query_opts` - options forwarded to `repo.query!/3` (e.g. `:timeout`, `:log`)
 
   Returns `{count, records | nil}`, the same shape as `repo.insert_all/3`.
@@ -93,6 +95,9 @@ defmodule AshPostgres.Upsert do
 
     {returning_sql, returning_fields} =
       build_returning(opts[:returning], repo, resource, target_alias)
+
+    {returning_sql, returning_fields} =
+      add_previous(returning_sql, returning_fields, opts[:previous])
 
     sql =
       IO.iodata_to_binary([
@@ -252,6 +257,18 @@ defmodule AshPostgres.Upsert do
       {" RETURNING " <> col_sql <> ", (#{target_alias}.xmax = 0)",
        %{sources: sources, action: :from_inserted_flag}}
     end
+  end
+
+  # `RETURNING ..., old."col", ...`: one previous value per returned column, after everything
+  # else (see `AshPostgres.PreviousValues`).
+  defp add_previous(returning_sql, nil, _previous), do: {returning_sql, nil}
+
+  defp add_previous(returning_sql, returning_fields, previous) when previous in [nil, false],
+    do: {returning_sql, returning_fields}
+
+  defp add_previous(returning_sql, %{sources: sources} = returning_fields, previous) do
+    {returning_sql <> ", " <> Enum.map_join(sources, ", ", &"old.#{quote_name(&1)}"),
+     Map.put(returning_fields, :previous, previous)}
   end
 
   defp xmax_missing?(%Postgrex.Error{postgres: %{code: :undefined_column, message: message}}) do

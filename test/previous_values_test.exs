@@ -1,0 +1,384 @@
+# SPDX-FileCopyrightText: 2019 ash_postgres contributors <https://github.com/ash-project/ash_postgres/graphs/contributors>
+#
+# SPDX-License-Identifier: MIT
+
+defmodule AshPostgres.Test.PreviousValuesTest do
+  use AshPostgres.RepoCase, async: false
+  alias AshPostgres.Test.Post
+
+  require Ash.Query
+  require Ash.Expr
+
+  defp meta(record) do
+    {Ash.Resource.get_metadata(record, :changed?),
+     Ash.Resource.get_metadata(record, :changed_attributes),
+     Ash.Resource.get_metadata(record, :previous_record)}
+  end
+
+  defp upsert(attrs) do
+    Post
+    |> Ash.Changeset.for_create(:create, attrs)
+    |> Ash.create!(upsert?: true, upsert_fields: [:title, :score], return_previous?: true)
+  end
+
+  describe "upserts" do
+    test "an insert has no previous record and counts as a change" do
+      post = upsert(%{id: Ash.UUID.generate(), title: "a", score: 1})
+
+      assert {true, changed, nil} = meta(post)
+      assert :title in changed
+      assert :score in changed
+      refute :updated_at in changed
+    end
+
+    test "an update reports the previous record and only the attributes that changed" do
+      id = Ash.UUID.generate()
+      upsert(%{id: id, title: "a", score: 1})
+
+      post = upsert(%{id: id, title: "a", score: 2})
+
+      assert {true, [:score], previous} = meta(post)
+      assert previous.id == id
+      assert previous.score == 1
+      assert previous.title == "a"
+      assert post.score == 2
+    end
+
+    test "an update that writes the same values is not a change, despite `updated_at`" do
+      id = Ash.UUID.generate()
+      first = upsert(%{id: id, title: "a", score: 1})
+
+      post = upsert(%{id: id, title: "a", score: 1})
+
+      assert {false, [], previous} = meta(post)
+      assert previous.score == 1
+      assert DateTime.compare(post.updated_at, first.updated_at) in [:gt, :eq]
+    end
+
+    test "an upsert skipped by its condition is not a change" do
+      id = Ash.UUID.generate()
+      upsert(%{id: id, title: "a", score: 1})
+
+      post =
+        Post
+        |> Ash.Changeset.for_create(:create, %{id: id, title: "b", score: 1})
+        |> Ash.create!(
+          upsert?: true,
+          upsert_fields: [:title],
+          upsert_condition: Ash.Expr.expr(score != upsert_conflict(:score)),
+          return_skipped_upsert?: true,
+          return_previous?: true
+        )
+
+      assert Ash.Resource.get_metadata(post, :upsert_skipped)
+      assert post.title == "a"
+      assert {false, [], %{title: "a"}} = meta(post)
+    end
+
+    test "a case-only change to a ci_string is not a change, as Ash compares them" do
+      id = Ash.UUID.generate()
+
+      Post
+      |> Ash.Changeset.for_create(:create, %{id: id, title: "a", category: "foo"})
+      |> Ash.create!()
+
+      post =
+        Post
+        |> Ash.Changeset.for_create(:create, %{id: id, title: "a", category: "FOO"})
+        |> Ash.create!(upsert?: true, upsert_fields: [:category], return_previous?: true)
+
+      assert to_string(post.category) == "FOO"
+      assert {false, [], previous} = meta(post)
+      assert to_string(previous.category) == "foo"
+    end
+
+    test "without the context, no metadata is returned" do
+      post =
+        Post
+        |> Ash.Changeset.for_create(:create, %{title: "a"})
+        |> Ash.create!(upsert?: true, upsert_fields: [:title])
+
+      assert {nil, nil, nil} = meta(post)
+    end
+
+    test "bulk upserts report per record" do
+      existing = upsert(%{id: Ash.UUID.generate(), title: "a", score: 1})
+      unchanged = upsert(%{id: Ash.UUID.generate(), title: "b", score: 1})
+      new_id = Ash.UUID.generate()
+
+      %Ash.BulkResult{records: records, status: :success} =
+        Ash.bulk_create!(
+          [
+            %{id: existing.id, title: "a2", score: 1},
+            %{id: unchanged.id, title: "b", score: 1},
+            %{id: new_id, title: "c", score: 1}
+          ],
+          Post,
+          :create,
+          upsert?: true,
+          upsert_fields: [:title, :score],
+          return_records?: true,
+          return_previous?: true
+        )
+
+      by_id = Map.new(records, &{&1.id, &1})
+
+      assert {true, [:title], %{title: "a"}} = meta(by_id[existing.id])
+      assert {false, [], %{title: "b"}} = meta(by_id[unchanged.id])
+      assert {true, _, nil} = meta(by_id[new_id])
+    end
+  end
+
+  describe "updates" do
+    setup do
+      post =
+        Post
+        |> Ash.Changeset.for_create(:create, %{title: "a", score: 1})
+        |> Ash.create!()
+
+      %{post: post}
+    end
+
+    test "a single update reports the stored previous values", %{post: post} do
+      # Change the row behind the record's back: the previous record is what was stored,
+      # not the (stale) data the changeset was built from.
+      AshPostgres.TestRepo.query!("UPDATE posts SET score = 5 WHERE id = $1", [
+        Ecto.UUID.dump!(post.id)
+      ])
+
+      updated =
+        post
+        |> Ash.Changeset.for_update(:update, %{title: "b"})
+        |> Ash.update!(return_previous?: true)
+
+      assert {true, [:title], previous} = meta(updated)
+      assert previous.title == "a"
+      assert previous.score == 5
+    end
+
+    test "an atomic update with the same value is not a change", %{post: post} do
+      updated =
+        post
+        |> Ash.Changeset.for_update(:atomic_update, %{score: 1})
+        |> Ash.update!(return_previous?: true)
+
+      assert {false, [], %{score: 1}} = meta(updated)
+    end
+
+    test "an update that selects some fields compares only those", %{post: post} do
+      updated =
+        post
+        |> Ash.Changeset.for_update(:atomic_update, %{score: 3})
+        |> Ash.Changeset.select([:score])
+        |> Ash.update!(return_previous?: true)
+
+      assert {true, [:score], previous} = meta(updated)
+      assert previous.id == post.id
+      assert previous.score == 1
+    end
+
+    test "an atomic update with an expression reports the previous value", %{post: post} do
+      updated =
+        post
+        |> Ash.Changeset.new()
+        |> Ash.Changeset.atomic_update(:score, Ash.Expr.expr(score + 10))
+        |> Ash.Changeset.for_update(:atomic_update, %{})
+        |> Ash.update!(return_previous?: true)
+
+      assert updated.score == 11
+      assert {true, [:score], %{score: 1}} = meta(updated)
+    end
+
+    test "an atomic bulk update of a query reports per record", %{post: post} do
+      other =
+        Post
+        |> Ash.Changeset.for_create(:create, %{title: "z", score: 2})
+        |> Ash.create!()
+
+      %Ash.BulkResult{records: records} =
+        Post
+        |> Ash.Query.filter(id in ^[post.id, other.id])
+        |> Ash.bulk_update!(:atomic_update, %{score: 2},
+          strategy: :atomic,
+          return_records?: true,
+          return_previous?: true
+        )
+
+      by_id = Map.new(records, &{&1.id, &1})
+
+      assert {true, [:score], %{score: 1}} = meta(by_id[post.id])
+      assert {false, [], %{score: 2}} = meta(by_id[other.id])
+    end
+
+    test "a bulk update of a list reports per record", %{post: post} do
+      other =
+        Post
+        |> Ash.Changeset.for_create(:create, %{title: "z", score: 2})
+        |> Ash.create!()
+
+      %Ash.BulkResult{records: records} =
+        Ash.bulk_update!([post, other], :update, %{score: 2},
+          strategy: :stream,
+          return_records?: true,
+          return_previous?: true
+        )
+
+      by_id = Map.new(records, &{&1.id, &1})
+
+      assert {true, [:score], %{score: 1}} = meta(by_id[post.id])
+      assert {false, [], %{score: 2}} = meta(by_id[other.id])
+    end
+  end
+
+  describe "only touching updated_at when values change" do
+    # An update only touches `updated_at` when a value changes: Ash renders the update default
+    # as `CASE WHEN <new> IS DISTINCT FROM <old> THEN now ELSE updated_at END`.
+    test "an update with the same values leaves updated_at alone" do
+      post =
+        Post
+        |> Ash.Changeset.for_create(:create, %{title: "a", score: 1})
+        |> Ash.create!()
+
+      Process.sleep(2)
+
+      updated =
+        post
+        |> Ash.Changeset.for_update(:atomic_update, %{score: 1})
+        |> Ash.update!(return_previous?: true)
+
+      assert updated.updated_at == post.updated_at
+      assert {false, [], _} = meta(updated)
+
+      %Ash.BulkResult{records: [bulk_updated]} =
+        Post
+        |> Ash.Query.filter(id == ^post.id)
+        |> Ash.bulk_update!(:atomic_update, %{score: 1},
+          strategy: :atomic,
+          return_records?: true,
+          return_previous?: true
+        )
+
+      assert bulk_updated.updated_at == post.updated_at
+      assert {false, [], _} = meta(bulk_updated)
+      assert Ash.get!(Post, post.id).updated_at == post.updated_at
+
+      changed =
+        post
+        |> Ash.Changeset.for_update(:atomic_update, %{score: 2})
+        |> Ash.update!(return_previous?: true)
+
+      assert DateTime.after?(changed.updated_at, post.updated_at)
+      assert {true, [:score], _} = meta(changed)
+    end
+
+    # An upsert always sets its upsert fields and update defaults. To leave the row, and so
+    # `updated_at`, alone when nothing would change, skip the upsert with an `upsert_condition`
+    # comparing each upserted field to the incoming value. `is_distinct_from` treats two `nil`s
+    # as equal and `nil` against a value as different, unlike `!=`.
+    @upsert_if_changed Ash.Expr.expr(
+                         is_distinct_from(title, upsert_conflict(:title)) or
+                           is_distinct_from(score, upsert_conflict(:score))
+                       )
+
+    test "an upsert with an upsert_condition leaves updated_at alone when nothing changes" do
+      id = Ash.UUID.generate()
+
+      post =
+        Post
+        |> Ash.Changeset.for_create(:create, %{id: id, title: "a", score: nil})
+        |> Ash.create!()
+
+      Process.sleep(2)
+
+      upsert = fn attrs ->
+        Post
+        |> Ash.Changeset.for_create(:create, attrs)
+        |> Ash.create!(
+          upsert?: true,
+          upsert_fields: [:title, :score],
+          upsert_condition: @upsert_if_changed,
+          return_skipped_upsert?: true,
+          return_previous?: true
+        )
+      end
+
+      unchanged = upsert.(%{id: id, title: "a", score: nil})
+
+      assert Ash.Resource.get_metadata(unchanged, :upsert_skipped)
+      assert unchanged.updated_at == post.updated_at
+      assert Ash.get!(Post, id).updated_at == post.updated_at
+      assert {false, [], _} = meta(unchanged)
+
+      changed = upsert.(%{id: id, title: "a", score: 1})
+
+      refute Ash.Resource.get_metadata(changed, :upsert_skipped)
+      assert DateTime.after?(changed.updated_at, post.updated_at)
+      assert {true, [:score], %{score: nil}} = meta(changed)
+    end
+
+    test "a bulk upsert with an upsert_condition only touches the rows that change" do
+      same =
+        Post
+        |> Ash.Changeset.for_create(:create, %{title: "a", score: 1})
+        |> Ash.create!()
+
+      different =
+        Post
+        |> Ash.Changeset.for_create(:create, %{title: "b", score: 1})
+        |> Ash.create!()
+
+      Process.sleep(2)
+
+      %Ash.BulkResult{records: records, status: :success} =
+        Ash.bulk_create!(
+          [
+            %{id: same.id, title: "a", score: 1},
+            %{id: different.id, title: "b", score: 2}
+          ],
+          Post,
+          :create,
+          upsert?: true,
+          upsert_fields: [:title, :score],
+          upsert_condition: @upsert_if_changed,
+          return_skipped_upsert?: true,
+          return_records?: true,
+          return_previous?: true
+        )
+
+      by_id = Map.new(records, &{&1.id, &1})
+
+      assert by_id[same.id].updated_at == same.updated_at
+      assert {false, [], _} = meta(by_id[same.id])
+
+      assert DateTime.after?(by_id[different.id].updated_at, different.updated_at)
+      assert {true, [:score], %{score: 1}} = meta(by_id[different.id])
+    end
+  end
+
+  describe "unsupported resources" do
+    alias AshPostgres.Test.Temporal.Member
+
+    test "temporal resources don't support it" do
+      refute Ash.DataLayer.data_layer_can?(Member, :return_previous)
+      assert Ash.DataLayer.data_layer_can?(Post, :return_previous)
+    end
+
+    test "asking for it on an unsupported resource is an error, before anything is written" do
+      assert {:error,
+              %Ash.Error.Invalid{
+                errors: [%Ash.Error.Invalid.ReturnPreviousNotSupported{resource: Member}]
+              }} =
+               Member
+               |> Ash.Changeset.for_create(:create, %{id: 1, email: "a@b.c"})
+               |> Ash.create(upsert?: true, return_previous?: true)
+
+      assert_raise Ash.Error.Invalid, ~r/does not support `return_previous\?`/, fn ->
+        Ash.bulk_create([%{id: 1, email: "a@b.c"}], Member, :create,
+          upsert?: true,
+          upsert_fields: [:email],
+          return_previous?: true
+        )
+      end
+    end
+  end
+end

@@ -731,6 +731,12 @@ defmodule AshPostgres.DataLayer do
     do: not AshPostgres.DataLayer.Info.repo(resource, :mutate).disable_atomic_actions?()
 
   def can?(_, :upsert), do: true
+
+  # `RETURNING old` (see `AshPostgres.PreviousValues`) needs PostgreSQL 18, and temporal writes
+  # rewrite their `RETURNING` clause.
+  def can?(resource, :return_previous),
+    do: AshPostgres.PreviousValues.supported?(resource)
+
   def can?(_, :changeset_filter), do: true
 
   def can?(resource, {:join, other_resource}) do
@@ -1969,6 +1975,13 @@ defmodule AshPostgres.DataLayer do
                 else
                   {:ok, repo.all(query, repo_opts)}
                 end
+                |> then(fn {:ok, records} ->
+                  if AshPostgres.PreviousValues.requested?(changeset) do
+                    {:ok, Enum.map(records, &AshPostgres.PreviousValues.put_unchanged/1)}
+                  else
+                    {:ok, records}
+                  end
+                end)
               else
                 :ok
               end
@@ -1994,6 +2007,20 @@ defmodule AshPostgres.DataLayer do
                   Ecto.Query.exclude(query, :select)
                 end
 
+              previous =
+                if options[:return_records?] &&
+                     AshPostgres.PreviousValues.requested?(changeset) do
+                  AshPostgres.PreviousValues.check!(resource, repo)
+
+                  %{
+                    sources: previous_sources(resource, options[:action_select]),
+                    # Only the fields the updated record holds can be compared.
+                    compared: options[:action_select] || resource.__schema__(:fields)
+                  }
+                end
+
+              query = select_previous(query, previous)
+
               {_, results} =
                 with_savepoint(repo, query, fn ->
                   if Ash.Resource.Info.temporal?(resource) do
@@ -2014,7 +2041,10 @@ defmodule AshPostgres.DataLayer do
                 end)
 
               if options[:return_records?] do
-                results = AshSql.Query.remap_mapped_fields(results, query)
+                results =
+                  results
+                  |> AshSql.Query.remap_mapped_fields(query)
+                  |> Enum.map(&load_previous(&1, repo, previous))
 
                 if changeset.context[:data_layer][:use_atomic_update_data?] &&
                      Enum.count_until(results, 2) == 1 do
@@ -2037,6 +2067,24 @@ defmodule AshPostgres.DataLayer do
                   Map.merge(changeset.data, Map.take(result, modifying))
                   |> Map.update!(:aggregates, &Map.merge(&1, result.aggregates))
                   |> Map.update!(:calculations, &Map.merge(&1, result.calculations))
+                  |> then(fn record ->
+                    if previous do
+                      Map.update!(
+                        record,
+                        :__metadata__,
+                        &Map.merge(
+                          &1,
+                          Map.take(result.__metadata__, [
+                            :previous_record,
+                            :changed_attributes,
+                            :changed?
+                          ])
+                        )
+                      )
+                    else
+                      record
+                    end
+                  end)
                   |> then(&{:ok, [&1]})
                 else
                   {:ok, results}
@@ -2058,6 +2106,55 @@ defmodule AshPostgres.DataLayer do
             )
         end
     end
+  end
+
+  # The columns whose previous values an update returns (see `AshPostgres.PreviousValues`): the
+  # ones it returns, plus the primary key.
+  defp previous_sources(resource, action_select) do
+    fields =
+      case action_select do
+        nil ->
+          resource.__schema__(:fields)
+
+        fields ->
+          Enum.uniq(fields ++ Ash.Resource.Info.primary_key(resource))
+      end
+
+    fields
+    |> Enum.filter(&(&1 in resource.__schema__(:fields)))
+    |> Enum.map(&{&1, resource.__schema__(:field_source, &1) || &1})
+  end
+
+  # Adds `old."col"` for each previous source to the update's `RETURNING`, under the
+  # record's metadata (from where `load_previous/3` takes it).
+  defp select_previous(query, nil), do: query
+
+  defp select_previous(query, %{sources: sources}) do
+    old_values =
+      Map.new(sources, fn {_field, source} ->
+        {source, Ecto.Query.dynamic(fragment("old.?", identifier(^to_string(source))))}
+      end)
+
+    Ecto.Query.select_merge(query, ^%{__metadata__: %{__previous__: old_values}})
+  end
+
+  defp load_previous(record, _repo, nil), do: record
+
+  defp load_previous(record, repo, previous) do
+    {old_values, metadata} = Map.pop(record.__metadata__, :__previous__)
+    record = %{record | __metadata__: metadata}
+    resource = record.__struct__
+
+    previous_record =
+      resource
+      |> then(&repo.load(&1, old_values))
+      |> Map.put(:__meta__, record.__meta__)
+
+    AshPostgres.PreviousValues.put_metadata(
+      record,
+      previous_record,
+      previous.compared
+    )
   end
 
   # Every version of a temporal record shares its primary key, so a query rebuilt to join
@@ -2698,6 +2795,28 @@ defmodule AshPostgres.DataLayer do
         opts
       end
 
+    # An upsert can report each record's previous values (see `AshPostgres.PreviousValues`).
+    # Inserting rows is the only other thing `bulk_create` does, and they have none.
+    previous =
+      if options[:upsert?] && options.return_records? &&
+           AshPostgres.PreviousValues.requested?(Enum.at(changesets, 0)) do
+        AshPostgres.PreviousValues.check!(resource, repo)
+        true
+      end
+
+    # `:previous_record` is `nil` for an inserted row, which is told apart by its previous
+    # primary key, so that has to be returned.
+    opts =
+      if previous && is_list(opts[:returning]) do
+        Keyword.update!(
+          opts,
+          :returning,
+          &Enum.uniq(&1 ++ Ash.Resource.Info.primary_key(resource))
+        )
+      else
+        opts
+      end
+
     source = resolve_source(resource, Enum.at(changesets, 0))
 
     # Upserts run as `INSERT ... ON CONFLICT DO UPDATE` (see `AshPostgres.Upsert`): the only
@@ -2816,6 +2935,7 @@ defmodule AshPostgres.DataLayer do
               on_conflict: opts[:on_conflict],
               conflict_target: opts[:conflict_target],
               returning: opts[:returning],
+              previous: previous,
               query_opts: Keyword.take(opts, [:timeout, :log, :telemetry_options])
             )
           end)
@@ -2875,7 +2995,13 @@ defmodule AshPostgres.DataLayer do
                      {:ok, results} <- run_query(ecto_query, resource) do
                   results
                   |> Enum.map(fn result ->
-                    Ash.Resource.put_metadata(result, :upsert_skipped, true)
+                    result = Ash.Resource.put_metadata(result, :upsert_skipped, true)
+
+                    if previous do
+                      AshPostgres.PreviousValues.put_unchanged(result)
+                    else
+                      result
+                    end
                   end)
                   |> Enum.reduce(%{}, fn r, acc ->
                     Map.put(acc, Map.take(r, keys), r)
@@ -3021,6 +3147,23 @@ defmodule AshPostgres.DataLayer do
         opts
       end
 
+    previous =
+      if options[:return_records?] && AshPostgres.PreviousValues.requested?(changeset) do
+        AshPostgres.PreviousValues.check!(resource, repo)
+        true
+      end
+
+    opts =
+      if previous && is_list(opts[:returning]) do
+        Keyword.update!(
+          opts,
+          :returning,
+          &Enum.uniq(&1 ++ Ash.Resource.Info.primary_key(resource))
+        )
+      else
+        opts
+      end
+
     source = resolve_source(resource, changeset)
     pkey = Ash.Resource.Info.primary_key(resource)
     %{atomics: atomics, filter: filter} = changeset
@@ -3086,6 +3229,7 @@ defmodule AshPostgres.DataLayer do
             when_matched_condition_query: when_matched_condition_query,
             on_not_matched: :do_nothing,
             returning: opts[:returning],
+            previous: previous,
             report_action?: true
           )
         end)
@@ -4508,7 +4652,13 @@ defmodule AshPostgres.DataLayer do
                    {:ok, results} <- run_query(ecto_query, resource) do
                 case results do
                   [result] ->
-                    {:ok, Ash.Resource.put_metadata(result, :upsert_skipped, true)}
+                    result = Ash.Resource.put_metadata(result, :upsert_skipped, true)
+
+                    if AshPostgres.PreviousValues.requested?(changeset) do
+                      {:ok, AshPostgres.PreviousValues.put_unchanged(result)}
+                    else
+                      {:ok, result}
+                    end
 
                   # e.g. an `all_tenants?` identity conflicting with another tenant's record
                   [] ->
