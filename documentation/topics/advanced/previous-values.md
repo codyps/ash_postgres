@@ -48,6 +48,27 @@ This only limits what is returned. `:changed_attributes` and `:changed?` still c
 
 PostgreSQL compares a left-out attribute when its equality matches Ash's: strings (including `citext`), numbers, booleans, UUIDs, dates and times, binaries, maps (stored as `jsonb`) and arrays of these. For any other type, such as a custom type or one with a `migration_types` override, the old value is still read and compared in Elixir, then left out of the previous record. The primary key's old value is always read, to tell an inserted row apart.
 
+## Computing in `RETURNING` with `previous/1`
+
+To get a value derived from the old and new rows without sending the previous record back to Elixir, pass `returning`. It names expressions that the statement computes in its `RETURNING` clause. In them, a field is the new value and `previous(field)` is the old one, rendered as `old.<column>`. For an upsert that inserts, `previous(field)` is `nil`. The results are in the record's `:returning` metadata.
+
+```elixir
+post =
+  post
+  |> Ash.Changeset.for_update(:update, %{score: 9})
+  |> Ash.update!(
+    returning: [
+      jump: calc(score - previous(score), type: :integer),
+      title_changed?: expr(title != previous(title))
+    ]
+  )
+
+Ash.Resource.get_metadata(post, :returning)
+# => %{jump: 8, title_changed?: false}
+```
+
+This is independent of `return_previous?`, and works for updates (including atomic bulk updates of a query), upserts (single and bulk) and `Ash.update_many/4`. Expressions can reference only the resource's own attributes, not relationships, aggregates or calculations. Some records are never written: a skipped upsert, an update with no changes, or a plain insert. For these, the expressions are evaluated in Elixir, with `previous(field)` equal to `field`, or `nil` for an insert. A result that reads an attribute the actor can't read, by field policies, is an `%Ash.ForbiddenField{}`. `previous/1` can't be used anywhere else, such as in a filter. See `Ash.DataLayer.Returning`.
+
 ## Only touching `updated_at` when something changes
 
 An update already only touches `updated_at` (and other update defaults) when a value it writes differs from the stored one: Ash renders the default as `CASE WHEN <new> IS DISTINCT FROM <old> THEN <now> ELSE updated_at END`.
@@ -88,5 +109,5 @@ To avoid writing such rows at all, use an `upsert_condition` as shown above.
 
 ## Limitations
 
-- Requires PostgreSQL 18 or later, as declared by your repo's `min_pg_version/0`, and is not yet supported for temporal resources. `Ash.DataLayer.data_layer_can?(resource, :return_previous)` tells whether a resource supports it. Asking for it on one that doesn't fails with `Ash.Error.Invalid.ReturnPreviousNotSupported` before anything is written.
+- Requires PostgreSQL 18 or later, as declared by your repo's `min_pg_version/0`, and is not yet supported for temporal resources. `Ash.DataLayer.data_layer_can?(resource, :return_previous)` tells whether a resource supports it. Asking for it on one that doesn't fails with `Ash.Error.Invalid.ReturnPreviousNotSupported` before anything is written. The same applies to `returning` (`:returning`, `Ash.Error.Invalid.ReturningNotSupported`).
 - Returning both the new and the previous values doubles the size of each returned row. Use `previous_fields` to return fewer previous values.

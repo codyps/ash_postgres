@@ -94,6 +94,33 @@ defmodule AshPostgres.SqlImplementation do
      ), acc}
   end
 
+  def expr(
+        query,
+        %Ash.Query.Previous{attribute: attribute},
+        _bindings,
+        _embedded?,
+        acc,
+        _type
+      ) do
+    # The row before the write, in a `RETURNING` clause (PostgreSQL 18+). See
+    # `AshPostgres.Returning`.
+    {:ok,
+     Ecto.Query.dynamic(
+       [],
+       fragment(
+         "old.?",
+         identifier(
+           ^to_string(
+             AshPostgres.DataLayer.get_source_for_upsert_field(
+               attribute,
+               query.__ash_bindings__.resource
+             )
+           )
+         )
+       )
+     ), acc}
+  end
+
   def expr(query, %AshPostgres.Functions.Binding{}, _bindings, _embedded?, acc, _type) do
     binding =
       AshSql.Bindings.get_binding(

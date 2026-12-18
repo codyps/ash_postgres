@@ -619,6 +619,259 @@ defmodule AshPostgres.Test.PreviousValuesTest do
     end
   end
 
+  describe "returning" do
+    setup do
+      parent = self()
+      handler = "returning-sql-#{System.unique_integer()}"
+
+      :telemetry.attach(
+        handler,
+        [:ash_postgres, :test_repo, :query],
+        fn _, _, %{query: query}, _ ->
+          if String.contains?(query, "RETURNING") do
+            send(parent, {:returning_sql, query})
+          end
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+    end
+
+    defp exprs do
+      [
+        jump: Ash.Expr.calc(score - previous(score), type: :integer),
+        title_changed?: Ash.Expr.expr(title != previous(title)),
+        inserted?: Ash.Expr.expr(is_nil(previous(id)))
+      ]
+    end
+
+    defp returned(record), do: Ash.Resource.get_metadata(record, :returning)
+
+    defp returning_sql do
+      assert_received {:returning_sql, sql}
+      sql
+    end
+
+    # The expressions are computed by the statement, from the old and new rows.
+    defp assert_computed_in_returning(sql) do
+      [_, returning] = String.split(sql, "RETURNING", parts: 2)
+      assert returning =~ ~s|old."score"|
+      assert returning =~ ~s|old."title_column"|
+      assert returning =~ ~s|old."id"|
+    end
+
+    defp post(attrs \\ %{}) do
+      Post
+      |> Ash.Changeset.for_create(:create, Map.merge(%{title: "a", score: 1}, attrs))
+      |> Ash.create!()
+    end
+
+    test "an update computes them in its RETURNING" do
+      post = post()
+      flush_sql()
+
+      updated =
+        post
+        |> Ash.Changeset.for_update(:update, %{score: 9})
+        |> Ash.update!(returning: exprs())
+
+      assert returned(updated) == %{jump: 8, title_changed?: false, inserted?: false}
+      assert_computed_in_returning(returning_sql())
+      # They don't need `return_previous?`.
+      assert Ash.Resource.get_metadata(updated, :previous_record) == nil
+    end
+
+    test "an atomic bulk update of a query computes them per record" do
+      post = post()
+      other = post(%{score: 5})
+      flush_sql()
+
+      %Ash.BulkResult{records: records, status: :success} =
+        Post
+        |> Ash.Query.filter(id in ^[post.id, other.id])
+        |> Ash.bulk_update!(:update, %{},
+          atomic_update: %{score: Ash.Expr.expr(score * 2)},
+          strategy: :atomic,
+          return_records?: true,
+          returning: exprs()
+        )
+
+      by_id = Map.new(records, &{&1.id, &1})
+      assert %{jump: 1} = returned(by_id[post.id])
+      assert %{jump: 5} = returned(by_id[other.id])
+      assert_computed_in_returning(returning_sql())
+    end
+
+    test "an upsert computes them in its RETURNING, with previous values nil when it inserts" do
+      post = post()
+      flush_sql()
+
+      updated =
+        Post
+        |> Ash.Changeset.for_create(:create, %{id: post.id, title: "b", score: 4})
+        |> Ash.create!(upsert?: true, upsert_fields: [:title, :score], returning: exprs())
+
+      assert returned(updated) == %{jump: 3, title_changed?: true, inserted?: false}
+      sql = returning_sql()
+      assert sql =~ "INSERT"
+      assert_computed_in_returning(sql)
+
+      inserted =
+        Post
+        |> Ash.Changeset.for_create(:create, %{title: "n", score: 2})
+        |> Ash.create!(upsert?: true, upsert_fields: [:title, :score], returning: exprs())
+
+      assert %{jump: nil, inserted?: true} = returned(inserted)
+    end
+
+    test "parameters in the expressions are numbered after the statement's own" do
+      post = post()
+      other = post(%{score: 10})
+
+      %Ash.BulkResult{records: records, status: :success} =
+        Ash.bulk_create!(
+          [
+            %{id: post.id, title: "b", score: 4},
+            %{id: other.id, title: "z", score: 11},
+            %{title: "new", score: 3}
+          ],
+          Post,
+          :create,
+          upsert?: true,
+          upsert_fields: [:title, :score],
+          return_records?: true,
+          returning: [
+            big_jump?: Ash.Expr.expr(score - previous(score) > ^2),
+            label: Ash.Expr.expr(^"was: " <> previous(title))
+          ]
+        )
+
+      by_title = Map.new(records, &{&1.title, returned(&1)})
+      assert by_title["b"] == %{big_jump?: true, label: "was: a"}
+      assert by_title["z"] == %{big_jump?: false, label: "was: a"}
+      assert by_title["new"] == %{big_jump?: nil, label: nil}
+    end
+
+    test "update_many (a MERGE) computes them in its RETURNING" do
+      post = post()
+      other = post(%{score: 5})
+      flush_sql()
+
+      %Ash.BulkResult{records: records, status: :success} =
+        Ash.update_many!(
+          [{post, %{score: 2}}, {other, %{title: "y"}}],
+          Post,
+          :update,
+          strategy: :atomic,
+          return_records?: true,
+          returning: exprs() ++ [over: Ash.Expr.expr(score > ^3)]
+        )
+
+      by_id = Map.new(records, &{&1.id, &1})
+
+      assert returned(by_id[post.id]) == %{
+               jump: 1,
+               title_changed?: false,
+               inserted?: false,
+               over: false
+             }
+
+      assert returned(by_id[other.id]) == %{
+               jump: 0,
+               title_changed?: true,
+               inserted?: false,
+               over: true
+             }
+
+      sql = returning_sql()
+      assert sql =~ "MERGE"
+      assert_computed_in_returning(sql)
+    end
+
+    test "records the write leaves as they were are evaluated in Elixir" do
+      post = post()
+
+      unchanged =
+        post
+        |> Ash.Changeset.for_update(:update, %{})
+        |> Ash.update!(returning: exprs())
+
+      assert returned(unchanged) == %{jump: 0, title_changed?: false, inserted?: false}
+
+      skipped =
+        Post
+        |> Ash.Changeset.for_create(:create, %{id: post.id, title: "b", score: 4})
+        |> Ash.create!(
+          upsert?: true,
+          upsert_fields: [:title, :score],
+          upsert_condition: Ash.Expr.expr(false),
+          return_skipped_upsert?: true,
+          returning: exprs()
+        )
+
+      assert Ash.Resource.get_metadata(skipped, :upsert_skipped)
+      assert returned(skipped) == %{jump: 0, title_changed?: false, inserted?: false}
+    end
+
+    test "a plain create has no previous values" do
+      created =
+        Post
+        |> Ash.Changeset.for_create(:create, %{title: "a", score: 1})
+        |> Ash.create!(returning: exprs())
+
+      assert returned(created) == %{jump: nil, title_changed?: nil, inserted?: true}
+    end
+
+    test "a result that reads a field the actor can't read is forbidden" do
+      org =
+        SecretOrg
+        |> Ash.Changeset.for_create(:create, %{name: "a", department: "d1"})
+        |> Ash.create!(authorize?: false)
+
+      returning = [
+        department_changed?: Ash.Expr.expr(department != previous(department)),
+        name_changed?: Ash.Expr.expr(name != previous(name))
+      ]
+
+      updated =
+        org
+        |> Ash.Changeset.for_update(:update, %{name: "b", department: "d2"},
+          actor: %{admin?: false}
+        )
+        |> Ash.update!(returning: returning)
+
+      assert %{
+               department_changed?: %Ash.ForbiddenField{},
+               name_changed?: true
+             } = returned(updated)
+
+      updated =
+        updated
+        |> Ash.Changeset.for_update(:update, %{department: "d3"}, actor: %{admin?: true})
+        |> Ash.update!(returning: returning)
+
+      assert %{department_changed?: true, name_changed?: false} = returned(updated)
+    end
+
+    test "previous/1 can't be used outside of returning" do
+      assert {:error, error} =
+               Post
+               |> Ash.Query.filter(previous(score) == 1)
+               |> Ash.read()
+
+      assert Exception.message(error) =~ "can only be used in the `returning` expressions"
+    end
+
+    defp flush_sql do
+      receive do
+        {:returning_sql, _} -> flush_sql()
+      after
+        0 -> :ok
+      end
+    end
+  end
+
   describe "field policies" do
     @user %{admin?: false}
     @admin %{admin?: true}

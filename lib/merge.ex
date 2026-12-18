@@ -133,6 +133,18 @@ defmodule AshPostgres.Merge do
     not_matched_sql = " WHEN NOT MATCHED THEN DO NOTHING"
     {returning_sql, returning_fields} = build_returning(opts, resource, target_alias)
 
+    {returning_sql, returning_fields, returning_params} =
+      AshPostgres.Returning.add_to_returning(
+        returning_sql,
+        returning_fields,
+        repo,
+        resource,
+        {table, prefix},
+        target_alias,
+        opts[:returning_exprs],
+        counter + length(set_params)
+      )
+
     sql =
       IO.iodata_to_binary([
         "MERGE INTO ",
@@ -149,7 +161,9 @@ defmodule AshPostgres.Merge do
         returning_sql
       ])
 
-    params = values_params ++ on_predicate_params ++ when_matched_cond_params ++ set_params
+    params =
+      values_params ++
+        on_predicate_params ++ when_matched_cond_params ++ set_params ++ returning_params
 
     result = repo.query!(sql, params)
 
@@ -350,9 +364,18 @@ defmodule AshPostgres.Merge do
   # whether it changed), which become the metadata described in `AshPostgres.PreviousValues`.
   def load_returned_rows(repo, resource, rows, %{sources: sources, action: mode} = fields, meta) do
     previous = fields[:previous]
+    returning = fields[:returning]
     source_count = length(sources)
 
     Enum.map(rows, fn row ->
+      # `returning` expressions (see `AshPostgres.Returning`) come last.
+      {row, returning_values} =
+        if returning do
+          Enum.split(row, length(row) - length(returning))
+        else
+          {row, nil}
+        end
+
       {row, old_values} =
         if previous do
           Enum.split(row, length(row) - source_count)
@@ -377,13 +400,24 @@ defmodule AshPostgres.Merge do
           record
         end
 
-      if previous do
-        AshPostgres.PreviousValues.put_from_returning(
+      record =
+        if previous do
+          AshPostgres.PreviousValues.put_from_returning(
+            record,
+            resource,
+            previous,
+            Enum.zip(sources, old_values),
+            &load_record(repo, resource, &1, meta)
+          )
+        else
+          record
+        end
+
+      if returning do
+        AshPostgres.Returning.put(
           record,
-          resource,
-          previous,
-          Enum.zip(sources, old_values),
-          &load_record(repo, resource, &1, meta)
+          returning,
+          returning |> Enum.map(& &1.name) |> Enum.zip(returning_values) |> Map.new()
         )
       else
         record

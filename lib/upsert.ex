@@ -99,6 +99,18 @@ defmodule AshPostgres.Upsert do
     {returning_sql, returning_fields} =
       add_previous(returning_sql, returning_fields, opts[:previous])
 
+    {returning_sql, returning_fields, returning_params} =
+      AshPostgres.Returning.add_to_returning(
+        returning_sql,
+        returning_fields,
+        repo,
+        resource,
+        {table, prefix},
+        target_alias,
+        opts[:returning_exprs],
+        counter + length(on_conflict_params)
+      )
+
     sql =
       IO.iodata_to_binary([
         "INSERT INTO ",
@@ -113,7 +125,7 @@ defmodule AshPostgres.Upsert do
         returning_sql
       ])
 
-    params = values_params ++ on_conflict_params
+    params = values_params ++ on_conflict_params ++ returning_params
 
     query_opts =
       Keyword.merge(
