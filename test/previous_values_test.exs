@@ -9,6 +9,57 @@ defmodule AshPostgres.Test.PreviousValuesTest do
   require Ash.Query
   require Ash.Expr
 
+  defmodule Domain do
+    @moduledoc false
+    use Ash.Domain
+
+    resources do
+      allow_unregistered?(true)
+    end
+  end
+
+  # `department` is only visible to admins.
+  defmodule SecretOrg do
+    @moduledoc false
+    use Ash.Resource,
+      domain: Domain,
+      data_layer: AshPostgres.DataLayer,
+      authorizers: [Ash.Policy.Authorizer],
+      primary_read_warning?: false
+
+    postgres do
+      table("orgs")
+      repo(AshPostgres.TestRepo)
+    end
+
+    policies do
+      policy always() do
+        authorize_if(always())
+      end
+    end
+
+    field_policies do
+      field_policy :department do
+        authorize_if(actor_attribute_equals(:admin?, true))
+      end
+
+      field_policy :* do
+        authorize_if(always())
+      end
+    end
+
+    actions do
+      default_accept([:name, :department])
+      defaults([:read, :destroy, create: :*, update: :*])
+    end
+
+    attributes do
+      uuid_primary_key(:id, writable?: true)
+      attribute(:name, :string, public?: true)
+      attribute(:department, :string, public?: true)
+    end
+  end
+
   defp meta(record) do
     {Ash.Resource.get_metadata(record, :changed?),
      Ash.Resource.get_metadata(record, :changed_attributes),
@@ -352,6 +403,73 @@ defmodule AshPostgres.Test.PreviousValuesTest do
 
       assert DateTime.after?(by_id[different.id].updated_at, different.updated_at)
       assert {true, [:score], %{score: 1}} = meta(by_id[different.id])
+    end
+  end
+
+  describe "field policies" do
+    @user %{admin?: false}
+    @admin %{admin?: true}
+
+    defp secret_org do
+      SecretOrg
+      |> Ash.Changeset.for_create(:create, %{name: "a", department: "d1"})
+      |> Ash.create!(authorize?: false)
+    end
+
+    defp assert_department_hidden(org) do
+      assert %Ash.ForbiddenField{field: :department} = org.department
+      assert {true, [:name], previous} = meta(org)
+      assert previous.name == "a"
+      assert %Ash.ForbiddenField{field: :department} = previous.department
+    end
+
+    test "an update hides fields the actor can't read in the previous record" do
+      secret_org()
+      |> Ash.Changeset.for_update(:update, %{name: "b", department: "d2"}, actor: @user)
+      |> Ash.update!(return_previous?: true)
+      |> assert_department_hidden()
+    end
+
+    test "a bulk update hides fields the actor can't read in previous records" do
+      org = secret_org()
+
+      %Ash.BulkResult{records: [record]} =
+        SecretOrg
+        |> Ash.Query.filter(id == ^org.id)
+        |> Ash.bulk_update!(:update, %{name: "b", department: "d2"},
+          actor: @user,
+          strategy: :atomic,
+          return_records?: true,
+          return_previous?: true
+        )
+
+      assert_department_hidden(record)
+    end
+
+    test "an upsert hides fields the actor can't read in previous records" do
+      org = secret_org()
+
+      %Ash.BulkResult{records: [record]} =
+        Ash.bulk_create!([%{id: org.id, name: "b", department: "d2"}], SecretOrg, :create,
+          actor: @user,
+          upsert?: true,
+          upsert_fields: [:name, :department],
+          return_records?: true,
+          return_previous?: true
+        )
+
+      assert_department_hidden(record)
+    end
+
+    test "an actor who can read the field sees its previous value" do
+      org =
+        secret_org()
+        |> Ash.Changeset.for_update(:update, %{name: "b", department: "d2"}, actor: @admin)
+        |> Ash.update!(return_previous?: true)
+
+      assert {true, changed, previous} = meta(org)
+      assert Enum.sort(changed) == [:department, :name]
+      assert previous.department == "d1"
     end
   end
 

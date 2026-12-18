@@ -30,6 +30,8 @@ The same option works for `Ash.create/2` with `upsert?: true`, `Ash.bulk_create/
 - `:changed_attributes` lists the attributes whose value differs from the previous record. For an inserted record, it lists every returned attribute.
 - `:changed?` is `true` when `:changed_attributes` is not empty.
 
+Field policies apply to this metadata as they apply to the returned record. An attribute the actor can't read is an `%Ash.ForbiddenField{}` in `:previous_record` too, and is left out of `:changed_attributes`. `:changed?` still describes the whole write, so it is `true` when only a hidden attribute changed.
+
 A write that changes nothing still has this metadata: an upsert skipped by its `upsert_condition` (returned with `return_skipped_upsert?: true`), or an update with no changes, reports itself as its own previous record, with `changed?: false`.
 
 ## Only touching `updated_at` when something changes
