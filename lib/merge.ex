@@ -65,14 +65,10 @@ defmodule AshPostgres.Merge do
     * `:when_matched_condition_query` - optional `Ecto.Query` (`select: 1`, `where: <cond>`) whose
       WHERE becomes `WHEN MATCHED AND (<cond>)` (may reference `EXCLUDED`)
     * `:returning` - `true`, a list of fields, or `false`/`nil`
-  defp add_previous({sql, %{sources: sources} = fields}, plan) do
-    {sql <> ", " <>
-       Enum.map_join(
-         sources,
-         ", ",
-         &AshPostgres.PreviousValues.returning_sql(plan, &1, quote_name(&1))
-       ), Map.put(fields, :previous, plan)}
-  end
+    * `:previous` - a plan (see `AshPostgres.PreviousValues.plan/3`) to also return each row's
+      previous values, with PostgreSQL 18's `RETURNING old`. Requires `:returning`.
+    * `:returning_exprs` - `returning` expressions to compute in `RETURNING` (see
+      `AshPostgres.Returning`). Requires `:returning`.
     * `:report_action?` - when true, append `merge_action()` and tag returned records with
       `:upsert_action` (`:update`) metadata
 
@@ -311,18 +307,18 @@ defmodule AshPostgres.Merge do
     |> add_previous(opts[:previous])
   end
 
-  # `RETURNING ..., old."col", ...`: one previous value (or whether it changed) per returned
-  # column, after everything else (see `AshPostgres.PreviousValues.plan/2`).
+  # `RETURNING ..., old."col", ...`: one previous value (or whether it changed) per column, after
+  # everything else (see `AshPostgres.PreviousValues.plan/3`).
   defp add_previous({sql, nil}, _previous), do: {sql, nil}
   defp add_previous({sql, fields}, previous) when previous in [nil, false], do: {sql, fields}
 
-  defp add_previous({sql, %{sources: sources} = fields}, plan) do
+  defp add_previous({sql, fields}, plan) do
     {sql <>
        ", " <>
        Enum.map_join(
-         sources,
+         plan.columns,
          ", ",
-         &AshPostgres.PreviousValues.returning_sql(plan, &1, quote_name(&1))
+         &AshPostgres.PreviousValues.returning_sql(&1, quote_name(elem(&1, 0)))
        ), Map.put(fields, :previous, plan)}
   end
 
@@ -378,7 +374,7 @@ defmodule AshPostgres.Merge do
 
       {row, old_values} =
         if previous do
-          Enum.split(row, length(row) - source_count)
+          Enum.split(row, length(row) - length(previous.columns))
         else
           {row, nil}
         end
@@ -406,7 +402,7 @@ defmodule AshPostgres.Merge do
             record,
             resource,
             previous,
-            Enum.zip(sources, old_values),
+            Enum.zip(previous.columns, old_values),
             &load_record(repo, resource, &1, meta)
           )
         else

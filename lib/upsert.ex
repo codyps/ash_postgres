@@ -55,7 +55,7 @@ defmodule AshPostgres.Upsert do
       `where` (the upsert condition), rendered into `DO UPDATE SET ... [WHERE ...]`
     * `:conflict_target` (required) - a list of attribute names, or `{:unsafe_fragment, sql}`
     * `:returning` - `true`, a list of fields, or `false`/`nil`
-    * `:previous` - a plan (see `AshPostgres.PreviousValues.plan/2`) to also return each row's
+    * `:previous` - a plan (see `AshPostgres.PreviousValues.plan/3`) to also return each row's
       previous values, with PostgreSQL 18's `RETURNING old`. Requires `:returning`.
     * `:query_opts` - options forwarded to `repo.query!/3` (e.g. `:timeout`, `:log`)
 
@@ -271,20 +271,20 @@ defmodule AshPostgres.Upsert do
     end
   end
 
-  # `RETURNING ..., old."col", ...`: one previous value (or whether it changed) per returned
-  # column, after everything else (see `AshPostgres.PreviousValues.plan/2`).
+  # `RETURNING ..., old."col", ...`: one previous value (or whether it changed) per column, after
+  # everything else (see `AshPostgres.PreviousValues.plan/3`).
   defp add_previous(returning_sql, nil, _previous), do: {returning_sql, nil}
 
   defp add_previous(returning_sql, returning_fields, previous) when previous in [nil, false],
     do: {returning_sql, returning_fields}
 
-  defp add_previous(returning_sql, %{sources: sources} = returning_fields, plan) do
+  defp add_previous(returning_sql, returning_fields, plan) do
     {returning_sql <>
        ", " <>
        Enum.map_join(
-         sources,
+         plan.columns,
          ", ",
-         &AshPostgres.PreviousValues.returning_sql(plan, &1, quote_name(&1))
+         &AshPostgres.PreviousValues.returning_sql(&1, quote_name(elem(&1, 0)))
        ), Map.put(returning_fields, :previous, plan)}
   end
 

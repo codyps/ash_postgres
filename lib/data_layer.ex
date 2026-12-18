@@ -2026,10 +2026,7 @@ defmodule AshPostgres.DataLayer do
                      AshPostgres.PreviousValues.requested?(changeset) do
                   AshPostgres.PreviousValues.check!(resource, repo)
 
-                  %{
-                    sources: previous_sources(resource, options[:action_select]),
-                    plan: AshPostgres.PreviousValues.plan(resource, changeset)
-                  }
+                  AshPostgres.PreviousValues.plan(resource, changeset, options[:action_select])
                 end
 
               returning =
@@ -2120,26 +2117,10 @@ defmodule AshPostgres.DataLayer do
     end
   end
 
-  # The columns whose previous values an update returns (see `AshPostgres.PreviousValues`): the
-  # ones it returns, plus the primary key.
-  defp previous_sources(resource, action_select) do
-    fields =
-      case action_select do
-        nil ->
-          resource.__schema__(:fields)
-
-        fields ->
-          Enum.uniq(fields ++ Ash.Resource.Info.primary_key(resource))
-      end
-
-    fields
-    |> Enum.filter(&(&1 in resource.__schema__(:fields)))
-    |> Enum.map(&{&1, resource.__schema__(:field_source, &1) || &1})
-  end
-
-  # Adds `old."col"` for each previous source to the update's `RETURNING` (or, for a column the
-  # plan only asks whether it changed, `old."col" IS DISTINCT FROM new."col"`), under the
-  # record's metadata (from where `load_previous/3` takes it).
+  # Adds to the update's `RETURNING`, under the record's metadata: `old."col"` for each column
+  # of the previous-values plan, or whether the write changed it for a column the plan flags
+  # (see `AshPostgres.PreviousValues.plan/3`), from where `load_previous/3` takes them; and the
+  # `returning` expressions (see `AshPostgres.Returning`).
   defp select_write_metadata(query, previous, returning) do
     {query, metadata} =
       case returning do
@@ -2171,20 +2152,34 @@ defmodule AshPostgres.DataLayer do
     AshPostgres.Returning.put(%{record | __metadata__: metadata}, specs, values || %{})
   end
 
-  defp previous_values(%{sources: sources, plan: plan}) do
-    Map.new(sources, fn {_field, source} ->
+  # Keyed by `{source, kind}` index in the plan's columns, as a source can appear twice.
+  defp previous_values(%{columns: columns}) do
+    columns
+    |> Enum.with_index()
+    |> Map.new(fn {{source, kind}, index} ->
       column = to_string(source)
 
       value =
-        if AshPostgres.PreviousValues.flag?(plan, source) do
-          Ecto.Query.dynamic(
-            fragment("(old.? IS DISTINCT FROM new.?)", identifier(^column), identifier(^column))
-          )
-        else
-          Ecto.Query.dynamic(fragment("old.?", identifier(^column)))
+        case kind do
+          :old ->
+            Ecto.Query.dynamic(fragment("old.?", identifier(^column)))
+
+          :native ->
+            Ecto.Query.dynamic(
+              fragment("(old.? IS DISTINCT FROM new.?)", identifier(^column), identifier(^column))
+            )
+
+          :text ->
+            Ecto.Query.dynamic(
+              fragment(
+                "(old.?::text IS DISTINCT FROM new.?::text)",
+                identifier(^column),
+                identifier(^column)
+              )
+            )
         end
 
-      {source, value}
+      {index, value}
     end)
   end
 
@@ -2198,8 +2193,10 @@ defmodule AshPostgres.DataLayer do
     AshPostgres.PreviousValues.put_from_returning(
       record,
       resource,
-      previous.plan,
-      Enum.to_list(old_values),
+      previous,
+      Enum.map(Enum.with_index(previous.columns), fn {column, index} ->
+        {column, Map.fetch!(old_values, index)}
+      end),
       fn values ->
         resource
         |> repo.load(Map.new(values))
@@ -2852,7 +2849,12 @@ defmodule AshPostgres.DataLayer do
       if options[:upsert?] && options.return_records? &&
            AshPostgres.PreviousValues.requested?(Enum.at(changesets, 0)) do
         AshPostgres.PreviousValues.check!(resource, repo)
-        AshPostgres.PreviousValues.plan(resource, Enum.at(changesets, 0))
+
+        AshPostgres.PreviousValues.plan(
+          resource,
+          Enum.at(changesets, 0),
+          options[:action_select]
+        )
       end
 
     # An upsert computes `returning` expressions in its `RETURNING` (see
@@ -3233,7 +3235,7 @@ defmodule AshPostgres.DataLayer do
     previous =
       if options[:return_records?] && AshPostgres.PreviousValues.requested?(changeset) do
         AshPostgres.PreviousValues.check!(resource, repo)
-        AshPostgres.PreviousValues.plan(resource, changeset)
+        AshPostgres.PreviousValues.plan(resource, changeset, options[:action_select])
       end
 
     returning_exprs =

@@ -84,55 +84,83 @@ defmodule AshPostgres.PreviousValues do
   ]
 
   @doc """
-  Plans the previous values of a write, from the changeset's `previous_fields`:
+  Plans the previous values of a write, from the changeset's `previous_fields` (by default, what
+  the write returns) and the fields the write returns (`returned`, its select: `nil` for all).
+
+  Every column is compared, whatever the write returns, so `:changed?` and
+  `:changed_attributes` describe the whole row. Returns:
 
     * `:keep` - the attributes the previous record holds.
-    * `:flag_sources` - the columns for which `RETURNING` only gives whether the write changed
-      them, `(old.<col> IS DISTINCT FROM new.<col>)`: those not kept, unless they are part of
-      the primary key (which tells an inserted row apart, see `inserted?/2`), have a
-      `migration_types` override, or have a storage type the database can't compare the way
-      Ash does. The other columns give their old value.
+    * `:columns` - what `RETURNING` gives about the previous row, in order, as
+      `{source, kind}`:
+      * `:old` - the column's old value (`old.<col>`), for the primary key (which tells an
+        inserted row apart, see `inserted?/2`) and the kept columns. A column the write returns
+        is then compared in Elixir.
+      * `:native` - whether the write changed the column, `old.<col> IS DISTINCT FROM new.<col>`,
+        for a column that is not kept or not returned, when the database compares its type the
+        way Ash does.
+      * `:text` - the same, on the column's text representation, for other types the write
+        doesn't return. This can report a change that Ash would not, but never misses one.
+        Other types that the write returns but that are not kept give their old value, which is
+        compared in Elixir.
   """
-  def plan(resource, changeset) do
+  def plan(resource, changeset, returned \\ nil) do
     keep = Ash.DataLayer.PreviousValues.previous_fields(changeset)
     pkey = Ash.Resource.Info.primary_key(resource)
     overridden = Keyword.keys(AshPostgres.DataLayer.Info.migration_types(resource))
+    fields = Enum.filter(resource.__schema__(:fields), &Ash.Resource.Info.attribute(resource, &1))
 
-    flag_sources =
-      for attribute <- Ash.Resource.Info.attributes(resource),
-          attribute.name not in keep,
-          attribute.name not in pkey,
-          attribute.name not in overridden,
-          db_comparable?(Ash.Type.storage_type(attribute.type, attribute.constraints)),
-          into: MapSet.new(),
-          do: resource.__schema__(:field_source, attribute.name) || attribute.name
+    returned =
+      case returned do
+        nil -> fields
+        returned -> Enum.uniq(List.wrap(returned) ++ pkey)
+      end
 
-    %{keep: keep, flag_sources: flag_sources}
+    columns =
+      Enum.flat_map(fields, fn name ->
+        source = source(resource, name)
+        attribute = Ash.Resource.Info.attribute(resource, name)
+
+        comparable? =
+          name not in overridden and
+            db_comparable?(Ash.Type.storage_type(attribute.type, attribute.constraints))
+
+        flag = if comparable?, do: :native, else: :text
+
+        cond do
+          name in pkey -> [{source, :old}]
+          name in keep and name in returned -> [{source, :old}]
+          name in keep -> [{source, :old}, {source, flag}]
+          comparable? or name not in returned -> [{source, flag}]
+          true -> [{source, :old}]
+        end
+      end)
+
+    %{keep: keep, columns: columns}
   end
+
+  defp source(resource, field), do: resource.__schema__(:field_source, field) || field
 
   defp db_comparable?({:array, type}), do: db_comparable?(type)
   defp db_comparable?(type), do: type in @db_comparable
 
-  @doc "Whether `RETURNING` gives only whether `source` changed (see `plan/2`)."
-  def flag?(%{flag_sources: flag_sources}, source), do: MapSet.member?(flag_sources, source)
+  @doc "The `RETURNING` expression for a column of the plan (see `plan/3`)."
+  def returning_sql({_source, :old}, quoted), do: "old.#{quoted}"
 
-  @doc "The `RETURNING` expression for a column's previous value, or for whether it changed."
-  def returning_sql(plan, source, quoted) do
-    if flag?(plan, source) do
-      "(old.#{quoted} IS DISTINCT FROM new.#{quoted})"
-    else
-      "old.#{quoted}"
-    end
-  end
+  def returning_sql({_source, :native}, quoted),
+    do: "(old.#{quoted} IS DISTINCT FROM new.#{quoted})"
+
+  def returning_sql({_source, :text}, quoted),
+    do: "(old.#{quoted}::text IS DISTINCT FROM new.#{quoted}::text)"
 
   @doc """
-  Puts the previous-values metadata on `record`, from the `RETURNING` values of its row's
-  previous columns. `old_by_source` is a list of `{source, value}`, with a boolean value for
-  each flagged column. `load` builds a record from `{source, value}` pairs.
+  Puts the previous-values metadata on `record`, from what `RETURNING` gave for the plan's
+  columns: a list of `{{source, kind}, value}` (see `plan/3`). `load` builds a record from
+  `{source, value}` pairs.
   """
-  def put_from_returning(record, resource, plan, old_by_source, load) do
-    {flags, values} = Enum.split_with(old_by_source, fn {source, _} -> flag?(plan, source) end)
-    previous = load.(values)
+  def put_from_returning(record, resource, plan, returned, load) do
+    {olds, flags} = Enum.split_with(returned, fn {{_source, kind}, _} -> kind == :old end)
+    previous = load.(Enum.map(olds, fn {{source, _}, value} -> {source, value} end))
 
     previous =
       if inserted?(resource, Map.from_struct(previous)) do
@@ -142,9 +170,11 @@ defmodule AshPostgres.PreviousValues do
       end
 
     Ash.DataLayer.PreviousValues.put_metadata(record, previous,
-      fields: Enum.map(values, fn {source, _} -> field_for_source(resource, source) end),
+      fields: Enum.map(olds, fn {{source, _}, _} -> field_for_source(resource, source) end),
       changes:
-        Map.new(flags, fn {source, changed?} -> {field_for_source(resource, source), changed?} end),
+        Map.new(flags, fn {{source, _}, changed?} ->
+          {field_for_source(resource, source), changed?}
+        end),
       keep: plan.keep
     )
   end

@@ -36,7 +36,7 @@ A write that changes nothing still has this metadata: an upsert skipped by its `
 
 ## Choosing the previous fields
 
-By default the previous record holds every attribute the write returns. To return only some of them, pass `previous_fields`: a list of attributes, or `{:all_except, attributes}`. The others are `%Ash.NotLoaded{}` in the previous record.
+By default the previous record holds the attributes the write returns: those in its `select` and the primary key, or all of them without a `select`. To choose others, pass `previous_fields`: a list of attributes, `{:all_except, attributes}`, or `:all` (`:selected` asks for the default). The attributes not chosen are `%Ash.NotLoaded{}` in the previous record.
 
 ```elixir
 post
@@ -44,9 +44,19 @@ post
 |> Ash.update!(return_previous?: true, previous_fields: {:all_except, [:body]})
 ```
 
-This only limits what is returned. `:changed_attributes` and `:changed?` still cover every attribute the write returns: for an attribute left out, the statement returns `old.<column> IS DISTINCT FROM new.<column>`, a single boolean, instead of its old value. So a large column can be left out without losing track of whether it changed.
+This only limits what is returned. `:changed_attributes` and `:changed?` still cover every attribute: for an attribute left out, the statement returns `old.<column> IS DISTINCT FROM new.<column>`, a single boolean, instead of its old value. So a large column can be left out without losing track of whether it changed. The same goes for attributes the write's `select` leaves out: `select` limits what is returned, not what is compared. If `previous_fields` names an attribute the write doesn't select, the statement returns both its old value and whether it changed, since the new value isn't there to compare with.
 
-PostgreSQL compares a left-out attribute when its equality matches Ash's: strings (including `citext`), numbers, booleans, UUIDs, dates and times, binaries, maps (stored as `jsonb`) and arrays of these. For any other type, such as a custom type or one with a `migration_types` override, the old value is still read and compared in Elixir, then left out of the previous record. The primary key's old value is always read, to tell an inserted row apart.
+To learn only whether, and what, a write changed, pass `previous_fields: []`, and `select` only the fields you need:
+
+```elixir
+post
+|> Ash.Changeset.for_update(:update, %{title: "new"})
+|> Ash.Changeset.select([:id])
+|> Ash.update!(return_previous?: true, previous_fields: [])
+|> Ash.Resource.changed?()
+```
+
+PostgreSQL compares a left-out attribute when its equality matches Ash's: strings (including `citext`), numbers, booleans, UUIDs, dates and times, binaries, maps (stored as `jsonb`) and arrays of these. For any other type, such as a custom type or one with a `migration_types` override, the old value is still read and compared in Elixir, then left out of the previous record. If the write doesn't return the attribute, its old and new values are compared as text in the database instead, `old.<column>::text IS DISTINCT FROM new.<column>::text`: this can report a change that Ash wouldn't (for example, the same value written in a different form), but never misses one. The primary key's old value is always read, to tell an inserted row apart.
 
 ## Computing in `RETURNING` with `previous/1`
 
