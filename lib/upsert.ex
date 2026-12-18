@@ -55,8 +55,8 @@ defmodule AshPostgres.Upsert do
       `where` (the upsert condition), rendered into `DO UPDATE SET ... [WHERE ...]`
     * `:conflict_target` (required) - a list of attribute names, or `{:unsafe_fragment, sql}`
     * `:returning` - `true`, a list of fields, or `false`/`nil`
-    * `:previous` - `true` to also return each row's previous values, with
-      PostgreSQL 18's `RETURNING old` (see `AshPostgres.PreviousValues`). Requires `:returning`.
+    * `:previous` - a plan (see `AshPostgres.PreviousValues.plan/2`) to also return each row's
+      previous values, with PostgreSQL 18's `RETURNING old`. Requires `:returning`.
     * `:query_opts` - options forwarded to `repo.query!/3` (e.g. `:timeout`, `:log`)
 
   Returns `{count, records | nil}`, the same shape as `repo.insert_all/3`.
@@ -259,16 +259,21 @@ defmodule AshPostgres.Upsert do
     end
   end
 
-  # `RETURNING ..., old."col", ...`: one previous value per returned column, after everything
-  # else (see `AshPostgres.PreviousValues`).
+  # `RETURNING ..., old."col", ...`: one previous value (or whether it changed) per returned
+  # column, after everything else (see `AshPostgres.PreviousValues.plan/2`).
   defp add_previous(returning_sql, nil, _previous), do: {returning_sql, nil}
 
   defp add_previous(returning_sql, returning_fields, previous) when previous in [nil, false],
     do: {returning_sql, returning_fields}
 
-  defp add_previous(returning_sql, %{sources: sources} = returning_fields, previous) do
-    {returning_sql <> ", " <> Enum.map_join(sources, ", ", &"old.#{quote_name(&1)}"),
-     Map.put(returning_fields, :previous, previous)}
+  defp add_previous(returning_sql, %{sources: sources} = returning_fields, plan) do
+    {returning_sql <>
+       ", " <>
+       Enum.map_join(
+         sources,
+         ", ",
+         &AshPostgres.PreviousValues.returning_sql(plan, &1, quote_name(&1))
+       ), Map.put(returning_fields, :previous, plan)}
   end
 
   defp xmax_missing?(%Postgrex.Error{postgres: %{code: :undefined_column, message: message}}) do

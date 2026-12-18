@@ -413,6 +413,212 @@ defmodule AshPostgres.Test.PreviousValuesTest do
     end
   end
 
+  describe "previous_fields" do
+    setup do
+      parent = self()
+      handler = "previous-fields-sql-#{System.unique_integer()}"
+
+      :telemetry.attach(
+        handler,
+        [:ash_postgres, :test_repo, :query],
+        fn _, _, %{query: query}, _ ->
+          if String.contains?(query, "old.") do
+            send(parent, {:previous_sql, query})
+          end
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+    end
+
+    defp previous_sql do
+      assert_received {:previous_sql, sql}
+      sql
+    end
+
+    # `score` (integer) and `stuff` (map, stored as jsonb) are compared by the database. The
+    # custom `composite_point` type returns its old value, to be compared in Elixir.
+    defp assert_compared_in_returning(sql, flagged, returned) do
+      for column <- flagged do
+        assert sql =~ ~s|(old."#{column}" IS DISTINCT FROM new."#{column}")|
+      end
+
+      for column <- returned do
+        assert sql =~ ~r/old\."#{column}"(?! IS DISTINCT)/
+      end
+    end
+
+    defp rich_post(attrs \\ %{}) do
+      Post
+      |> Ash.Changeset.for_create(
+        :create,
+        Map.merge(
+          %{title: "a", score: 1, stuff: %{"a" => 1}, composite_point: %{x: 1, y: 2}},
+          attrs
+        )
+      )
+      |> Ash.create!()
+    end
+
+    test "an update returns only the chosen previous values, and still reports every change" do
+      post = rich_post()
+      Process.sleep(2)
+
+      updated =
+        post
+        |> Ash.Changeset.for_update(:update, %{
+          title: "b",
+          score: 2,
+          stuff: %{"a" => 2},
+          composite_point: %{x: 3, y: 4}
+        })
+        |> Ash.update!(return_previous?: true, previous_fields: [:title])
+
+      assert {true, changed, previous} = meta(updated)
+      assert [:title, :score, :composite_point, :stuff, :updated_at] -- changed == []
+      assert previous.title == "a"
+      assert %Ash.NotLoaded{field: :score} = previous.score
+      assert %Ash.NotLoaded{field: :stuff} = previous.stuff
+      assert %Ash.NotLoaded{field: :composite_point} = previous.composite_point
+
+      assert_compared_in_returning(previous_sql(), [:score, :stuff], [
+        :title_column,
+        :composite_point,
+        :id
+      ])
+    end
+
+    test "fields that did not change are not reported" do
+      post = rich_post()
+
+      updated =
+        post
+        |> Ash.Changeset.for_update(:update, %{title: "b", stuff: %{"a" => 1}})
+        |> Ash.update!(return_previous?: true, previous_fields: [:title])
+
+      assert {true, [:title, :updated_at], %{title: "a"}} = meta(updated)
+    end
+
+    test "a bulk upsert compares the excluded fields in the database" do
+      post = rich_post()
+      Process.sleep(2)
+
+      %Ash.BulkResult{records: [upserted], status: :success} =
+        Ash.bulk_create!(
+          [%{id: post.id, title: "a", score: 1, stuff: %{"a" => 2}}],
+          Post,
+          :create,
+          upsert?: true,
+          upsert_fields: [:title, :score, :stuff],
+          return_records?: true,
+          return_previous?: true,
+          previous_fields: {:all_except, [:stuff, :score]}
+        )
+
+      assert {true, [:stuff, :updated_at], previous} = meta(upserted)
+      assert previous.title == "a"
+      assert %Ash.NotLoaded{} = previous.stuff
+      assert %Ash.NotLoaded{} = previous.score
+
+      assert_compared_in_returning(previous_sql(), [:score, :stuff], [:title_column, :id])
+    end
+
+    test "an upsert that inserts has no previous record" do
+      post =
+        Post
+        |> Ash.Changeset.for_create(:create, %{id: Ash.UUID.generate(), title: "a", score: nil})
+        |> Ash.create!(
+          upsert?: true,
+          upsert_fields: [:title, :score],
+          return_previous?: true,
+          previous_fields: [:title]
+        )
+
+      assert {true, changed, nil} = meta(post)
+      assert [:id, :title, :score, :updated_at] -- changed == []
+    end
+
+    test "an atomic bulk update of a query compares the excluded fields in the database" do
+      post = rich_post()
+      other = rich_post(%{score: 5})
+
+      %Ash.BulkResult{records: records, status: :success} =
+        Post
+        |> Ash.Query.filter(id in ^[post.id, other.id])
+        |> Ash.bulk_update!(:update, %{score: 5},
+          strategy: :atomic,
+          return_records?: true,
+          return_previous?: true,
+          previous_fields: [:title]
+        )
+
+      by_id = Map.new(records, &{&1.id, &1})
+
+      assert {true, changed, %{title: "a", score: %Ash.NotLoaded{}}} = meta(by_id[post.id])
+      assert :score in changed
+      assert {false, [], %{title: "a", score: %Ash.NotLoaded{}}} = meta(by_id[other.id])
+
+      assert_compared_in_returning(previous_sql(), [:score, :stuff], [
+        :title_column,
+        :composite_point,
+        :id
+      ])
+    end
+
+    test "update_many (a MERGE) compares the excluded fields in the database" do
+      post = rich_post()
+      other = rich_post()
+      same = rich_post()
+
+      %Ash.BulkResult{records: records, status: :success} =
+        Ash.update_many!(
+          [{post, %{score: 2}}, {other, %{stuff: %{"a" => 2}}}, {same, %{score: 1}}],
+          Post,
+          :update,
+          strategy: :atomic,
+          return_records?: true,
+          return_previous?: true,
+          previous_fields: [:title]
+        )
+
+      by_id = Map.new(records, &{&1.id, &1})
+
+      assert {true, changed, %{title: "a", score: %Ash.NotLoaded{}}} = meta(by_id[post.id])
+      assert :score in changed
+      refute :stuff in changed
+
+      assert {true, changed, %{title: "a", stuff: %Ash.NotLoaded{}}} = meta(by_id[other.id])
+      assert :stuff in changed
+      refute :score in changed
+
+      assert {false, [], %{title: "a"}} = meta(by_id[same.id])
+
+      sql = previous_sql()
+      assert sql =~ "MERGE"
+      assert_compared_in_returning(sql, [:score, :stuff], [:title_column, :composite_point, :id])
+    end
+
+    test "a skipped upsert keeps only the chosen fields" do
+      post = rich_post()
+
+      skipped =
+        Post
+        |> Ash.Changeset.for_create(:create, %{id: post.id, title: "a", score: 1})
+        |> Ash.create!(
+          upsert?: true,
+          upsert_fields: [:title, :score],
+          upsert_condition: Ash.Expr.expr(score != upsert_conflict(:score)),
+          return_skipped_upsert?: true,
+          return_previous?: true,
+          previous_fields: [:score]
+        )
+
+      assert Ash.Resource.get_metadata(skipped, :upsert_skipped)
+      assert {false, [], %{score: 1, title: %Ash.NotLoaded{}}} = meta(skipped)
+    end
+  end
+
   describe "field policies" do
     @user %{admin?: false}
     @admin %{admin?: true}

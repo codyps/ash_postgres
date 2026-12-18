@@ -22,17 +22,31 @@ Ash.Resource.get_metadata(post, :previous_record).title
 # => "old"
 ```
 
-The same option works for `Ash.create/2` with `upsert?: true`, `Ash.bulk_create/4` with `upsert?: true`, and `Ash.bulk_update/4` (with any strategy). Bulk actions need `return_records?: true`. A create that is not an upsert has no previous values, and its records carry none of this metadata.
+The same option works for `Ash.create/2` with `upsert?: true`, `Ash.bulk_create/4` with `upsert?: true`, `Ash.bulk_update/4` (with any strategy) and `Ash.update_many/4`. Bulk actions need `return_records?: true`. A create that is not an upsert has no previous values, and its records carry none of this metadata.
 
 ## Metadata
 
-- `:previous_record` is the record as it was immediately before the write. It holds the same attributes as the returned record, with no calculations, aggregates or relationships loaded. It is `nil` when an upsert inserted the record.
+- `:previous_record` is the record as it was immediately before the write. It holds the same attributes as the returned record (or those chosen with `previous_fields`, see below), with no calculations, aggregates or relationships loaded. It is `nil` when an upsert inserted the record.
 - `:changed_attributes` lists the attributes whose value differs from the previous record. For an inserted record, it lists every returned attribute.
 - `:changed?` is `true` when `:changed_attributes` is not empty. `Ash.Resource.changed?/2` answers the same question for chosen attributes, with `only:` or `except:`.
 
 Field policies apply to this metadata as they apply to the returned record. An attribute the actor can't read is an `%Ash.ForbiddenField{}` in `:previous_record` too, and is left out of `:changed_attributes`. `:changed?` still describes the whole write, so it is `true` when only a hidden attribute changed.
 
 A write that changes nothing still has this metadata: an upsert skipped by its `upsert_condition` (returned with `return_skipped_upsert?: true`), or an update with no changes, reports itself as its own previous record, with `changed?: false`.
+
+## Choosing the previous fields
+
+By default the previous record holds every attribute the write returns. To return only some of them, pass `previous_fields`: a list of attributes, or `{:all_except, attributes}`. The others are `%Ash.NotLoaded{}` in the previous record.
+
+```elixir
+post
+|> Ash.Changeset.for_update(:update, %{title: "new", body: new_body})
+|> Ash.update!(return_previous?: true, previous_fields: {:all_except, [:body]})
+```
+
+This only limits what is returned. `:changed_attributes` and `:changed?` still cover every attribute the write returns: for an attribute left out, the statement returns `old.<column> IS DISTINCT FROM new.<column>`, a single boolean, instead of its old value. So a large column can be left out without losing track of whether it changed.
+
+PostgreSQL compares a left-out attribute when its equality matches Ash's: strings (including `citext`), numbers, booleans, UUIDs, dates and times, binaries, maps (stored as `jsonb`) and arrays of these. For any other type, such as a custom type or one with a `migration_types` override, the old value is still read and compared in Elixir, then left out of the previous record. The primary key's old value is always read, to tell an inserted row apart.
 
 ## Only touching `updated_at` when something changes
 
@@ -75,4 +89,4 @@ To avoid writing such rows at all, use an `upsert_condition` as shown above.
 ## Limitations
 
 - Requires PostgreSQL 18 or later, as declared by your repo's `min_pg_version/0`, and is not yet supported for temporal resources. `Ash.DataLayer.data_layer_can?(resource, :return_previous)` tells whether a resource supports it. Asking for it on one that doesn't fails with `Ash.Error.Invalid.ReturnPreviousNotSupported` before anything is written.
-- Returning both the new and the previous values doubles the size of each returned row.
+- Returning both the new and the previous values doubles the size of each returned row. Use `previous_fields` to return fewer previous values.

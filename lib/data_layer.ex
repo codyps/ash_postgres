@@ -1977,7 +1977,8 @@ defmodule AshPostgres.DataLayer do
                 end
                 |> then(fn {:ok, records} ->
                   if AshPostgres.PreviousValues.requested?(changeset) do
-                    {:ok, Enum.map(records, &AshPostgres.PreviousValues.put_unchanged/1)}
+                    {:ok,
+                     Enum.map(records, &AshPostgres.PreviousValues.put_unchanged(&1, changeset))}
                   else
                     {:ok, records}
                   end
@@ -2014,8 +2015,7 @@ defmodule AshPostgres.DataLayer do
 
                   %{
                     sources: previous_sources(resource, options[:action_select]),
-                    # Only the fields the updated record holds can be compared.
-                    compared: options[:action_select] || resource.__schema__(:fields)
+                    plan: AshPostgres.PreviousValues.plan(resource, changeset)
                   }
                 end
 
@@ -2125,14 +2125,26 @@ defmodule AshPostgres.DataLayer do
     |> Enum.map(&{&1, resource.__schema__(:field_source, &1) || &1})
   end
 
-  # Adds `old."col"` for each previous source to the update's `RETURNING`, under the
+  # Adds `old."col"` for each previous source to the update's `RETURNING` (or, for a column the
+  # plan only asks whether it changed, `old."col" IS DISTINCT FROM new."col"`), under the
   # record's metadata (from where `load_previous/3` takes it).
   defp select_previous(query, nil), do: query
 
-  defp select_previous(query, %{sources: sources}) do
+  defp select_previous(query, %{sources: sources, plan: plan}) do
     old_values =
       Map.new(sources, fn {_field, source} ->
-        {source, Ecto.Query.dynamic(fragment("old.?", identifier(^to_string(source))))}
+        column = to_string(source)
+
+        value =
+          if AshPostgres.PreviousValues.flag?(plan, source) do
+            Ecto.Query.dynamic(
+              fragment("(old.? IS DISTINCT FROM new.?)", identifier(^column), identifier(^column))
+            )
+          else
+            Ecto.Query.dynamic(fragment("old.?", identifier(^column)))
+          end
+
+        {source, value}
       end)
 
     Ecto.Query.select_merge(query, ^%{__metadata__: %{__previous__: old_values}})
@@ -2145,15 +2157,16 @@ defmodule AshPostgres.DataLayer do
     record = %{record | __metadata__: metadata}
     resource = record.__struct__
 
-    previous_record =
-      resource
-      |> then(&repo.load(&1, old_values))
-      |> Map.put(:__meta__, record.__meta__)
-
-    AshPostgres.PreviousValues.put_metadata(
+    AshPostgres.PreviousValues.put_from_returning(
       record,
-      previous_record,
-      previous.compared
+      resource,
+      previous.plan,
+      Enum.to_list(old_values),
+      fn values ->
+        resource
+        |> repo.load(Map.new(values))
+        |> Map.put(:__meta__, record.__meta__)
+      end
     )
   end
 
@@ -2801,7 +2814,7 @@ defmodule AshPostgres.DataLayer do
       if options[:upsert?] && options.return_records? &&
            AshPostgres.PreviousValues.requested?(Enum.at(changesets, 0)) do
         AshPostgres.PreviousValues.check!(resource, repo)
-        true
+        AshPostgres.PreviousValues.plan(resource, Enum.at(changesets, 0))
       end
 
     # `:previous_record` is `nil` for an inserted row, which is told apart by its previous
@@ -2998,7 +3011,7 @@ defmodule AshPostgres.DataLayer do
                     result = Ash.Resource.put_metadata(result, :upsert_skipped, true)
 
                     if previous do
-                      AshPostgres.PreviousValues.put_unchanged(result)
+                      AshPostgres.PreviousValues.put_unchanged(result, previous)
                     else
                       result
                     end
@@ -3150,7 +3163,7 @@ defmodule AshPostgres.DataLayer do
     previous =
       if options[:return_records?] && AshPostgres.PreviousValues.requested?(changeset) do
         AshPostgres.PreviousValues.check!(resource, repo)
-        true
+        AshPostgres.PreviousValues.plan(resource, changeset)
       end
 
     opts =
@@ -4655,7 +4668,7 @@ defmodule AshPostgres.DataLayer do
                     result = Ash.Resource.put_metadata(result, :upsert_skipped, true)
 
                     if AshPostgres.PreviousValues.requested?(changeset) do
-                      {:ok, AshPostgres.PreviousValues.put_unchanged(result)}
+                      {:ok, AshPostgres.PreviousValues.put_unchanged(result, changeset)}
                     else
                       {:ok, result}
                     end

@@ -65,8 +65,14 @@ defmodule AshPostgres.Merge do
     * `:when_matched_condition_query` - optional `Ecto.Query` (`select: 1`, `where: <cond>`) whose
       WHERE becomes `WHEN MATCHED AND (<cond>)` (may reference `EXCLUDED`)
     * `:returning` - `true`, a list of fields, or `false`/`nil`
-    * `:previous` - `true` to also return each row's previous values, with
-      PostgreSQL 18's `RETURNING old` (see `AshPostgres.PreviousValues`). Requires `:returning`.
+  defp add_previous({sql, %{sources: sources} = fields}, plan) do
+    {sql <> ", " <>
+       Enum.map_join(
+         sources,
+         ", ",
+         &AshPostgres.PreviousValues.returning_sql(plan, &1, quote_name(&1))
+       ), Map.put(fields, :previous, plan)}
+  end
     * `:report_action?` - when true, append `merge_action()` and tag returned records with
       `:upsert_action` (`:update`) metadata
 
@@ -291,14 +297,19 @@ defmodule AshPostgres.Merge do
     |> add_previous(opts[:previous])
   end
 
-  # `RETURNING ..., old."col", ...`: one previous value per returned column, after everything
-  # else (see `AshPostgres.PreviousValues`).
+  # `RETURNING ..., old."col", ...`: one previous value (or whether it changed) per returned
+  # column, after everything else (see `AshPostgres.PreviousValues.plan/2`).
   defp add_previous({sql, nil}, _previous), do: {sql, nil}
   defp add_previous({sql, fields}, previous) when previous in [nil, false], do: {sql, fields}
 
-  defp add_previous({sql, %{sources: sources} = fields}, previous) do
-    {sql <> ", " <> Enum.map_join(sources, ", ", &"old.#{quote_name(&1)}"),
-     Map.put(fields, :previous, previous)}
+  defp add_previous({sql, %{sources: sources} = fields}, plan) do
+    {sql <>
+       ", " <>
+       Enum.map_join(
+         sources,
+         ", ",
+         &AshPostgres.PreviousValues.returning_sql(plan, &1, quote_name(&1))
+       ), Map.put(fields, :previous, plan)}
   end
 
   defp build_returning_fields(fields, resource, target_alias, report_action?) do
@@ -334,9 +345,9 @@ defmodule AshPostgres.Merge do
   def load_returned_rows(_repo, _resource, _rows, nil, _meta), do: nil
 
   #
-  # When `returning_fields` has `previous: true`, each row is
-  # followed by one more value per source column, from `RETURNING old.<col>`, which become the
-  # metadata described in `AshPostgres.PreviousValues`.
+  # When `returning_fields` has a `previous` plan, each row is followed by one more value per
+  # source column, from `RETURNING old.<col>` (or a boolean, for a column the plan only asks
+  # whether it changed), which become the metadata described in `AshPostgres.PreviousValues`.
   def load_returned_rows(repo, resource, rows, %{sources: sources, action: mode} = fields, meta) do
     previous = fields[:previous]
     source_count = length(sources)
@@ -367,19 +378,12 @@ defmodule AshPostgres.Merge do
         end
 
       if previous do
-        previous_record = load_record(repo, resource, Enum.zip(sources, old_values), meta)
-
-        previous_record =
-          if AshPostgres.PreviousValues.inserted?(resource, Map.from_struct(previous_record)) do
-            nil
-          else
-            previous_record
-          end
-
-        AshPostgres.PreviousValues.put_metadata(
+        AshPostgres.PreviousValues.put_from_returning(
           record,
-          previous_record,
-          Enum.map(sources, &field_for_source(resource, &1))
+          resource,
+          previous,
+          Enum.zip(sources, old_values),
+          &load_record(repo, resource, &1, meta)
         )
       else
         record
@@ -395,12 +399,6 @@ defmodule AshPostgres.Merge do
       prefix: meta[:prefix],
       schema: resource
     })
-  end
-
-  defp field_for_source(resource, source) do
-    Enum.find(resource.__schema__(:fields), source, fn field ->
-      resource.__schema__(:field_source, field) == source
-    end)
   end
 
   defp upsert_action(:merge_action, "INSERT"), do: :insert
